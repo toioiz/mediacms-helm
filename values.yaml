@@ -1,0 +1,153 @@
+# Default values for mediacms
+
+# Namespace configuration
+namespace:
+  create: false
+  name: "mediacms"
+  annotations: {}
+  labels: {}
+
+replicaCount: 1
+
+image:
+  repository: mediacms/mediacms
+  tag: "latest"  # Use latest for best compatibility
+  pullPolicy: IfNotPresent
+
+# Service configuration
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 80
+
+# Ingress configuration
+ingress:
+  enabled: false
+  className: "nginx"  # Use ingressClassName instead of annotation
+  annotations: {}
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    # nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    # nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+  hosts:
+    - host: mediacms.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+    # - secretName: mediacms-tls
+    #   hosts:
+    #     - mediacms.local
+
+# Persistence
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 20Gi
+  mediaFiles:
+    size: 100Gi
+
+# PostgreSQL configuration
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: ""
+    database: "mediacms"
+  primary:
+    persistence:
+      enabled: true
+      size: 10Gi
+
+# Redis configuration  
+redis:
+  enabled: true
+  auth:
+    enabled: false
+  master:
+    persistence:
+      enabled: true
+      size: 1Gi
+
+# Environment variables
+env:
+  # Admin user configuration
+  ADMIN_USER: admin
+  ADMIN_EMAIL: admin@mediacms.io
+  ADMIN_PASSWORD: ""  # Will be auto-generated if empty
+  
+  # Database settings (will be set automatically if using included PostgreSQL)
+  DB_HOST: ""
+  DB_NAME: mediacms
+  DB_USER: postgres
+  DB_PASS: ""
+  
+  # Redis settings (will be set automatically if using included Redis)
+  REDIS_HOST: ""
+  REDIS_PORT: 6379
+  
+  # Media settings
+  SECRET_KEY: ""  # Will be auto-generated if empty
+  DEBUG: "False"
+  ALLOWED_HOSTS: "*"
+  
+  # Email settings (optional)
+  EMAIL_HOST: ""
+  EMAIL_PORT: 587
+  EMAIL_HOST_USER: ""
+  EMAIL_HOST_PASSWORD: ""
+  EMAIL_USE_TLS: "True"
+
+# Resource limits
+resources:
+  limits:
+    cpu: 2000m
+    memory: 4Gi
+  requests:
+    cpu: 500m
+    memory: 1Gi
+
+# Worker configuration
+workers:
+  enabled: true
+  replicaCount: 2
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+
+# Migrations job
+migrations:
+  enabled: true
+  resources:
+    limits:
+      cpu: 500m
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+# Node selector, tolerations and affinity
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Security context
+securityContext:
+  runAsUser: 33  # www-data user
+  runAsGroup: 33  # www-data group
+  fsGroup: 33
+
+podSecurityContext:
+  runAsUser: 33
+  runAsGroup: 33
+  allowPrivilegeEscalation: false
+
+# Service account
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""

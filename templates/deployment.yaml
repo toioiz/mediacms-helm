@@ -1,0 +1,340 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mediacms.fullname" . }}
+  namespace: {{ include "mediacms.namespace" . }}
+  labels:
+    {{- include "mediacms.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "mediacms.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        {{- include "mediacms.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: web
+    spec:
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        fsGroup: 33
+      serviceAccountName: {{ include "mediacms.serviceAccountName" . }}
+      initContainers:
+      - name: fix-permissions
+        image: busybox:1.35
+        command: ['sh', '-c']
+        args:
+        - |
+          echo "Fixing volume permissions..."
+          chown -R 33:33 /home/mediacms.io/mediacms
+          chown -R 33:33 /home/mediacms.io/mediacms/media_files
+          chmod -R 755 /home/mediacms.io/mediacms
+          chmod -R 755 /home/mediacms.io/mediacms/media_files
+          echo "Permissions fixed"
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+        volumeMounts:
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          mountPath: /home/mediacms.io/mediacms
+        - name: media
+          mountPath: /home/mediacms.io/mediacms/media_files
+        {{- end }}
+      #- name: download-source
+      #  image: alpine/git:latest
+      #  command: ["/bin/sh"]
+      #  args:
+      #  - -c
+      #  - |
+      #    echo "Downloading MediaCMS source code..."
+      #    if [ ! -f "/home/mediacms.io/mediacms/manage.py" ]; then
+      #      echo "Source code not found, downloading..."
+      #      git clone https://github.com/mediacms-io/mediacms.git /tmp/mediacms
+      #      echo "Copying source to persistent volume..."
+      #      cp -r /tmp/mediacms/* /home/mediacms.io/mediacms/
+      #      chown -R 33:33 /home/mediacms.io/mediacms
+      #      chmod -R 755 /home/mediacms.io/mediacms
+      #      echo "Source code download completed"
+      #    else
+      #      echo "Source code already exists, skipping download"
+      #    fi
+      #  volumeMounts:
+      #  - name: data
+      #    mountPath: /home/mediacms.io/mediacms
+      #  securityContext:
+      #    runAsUser: 0
+      #  securityContext:
+      #    runAsUser: 0
+      #    runAsGroup: 0
+      - name: copy-static-files
+        image: mediacms/mediacms:{{ .Values.image.tag }}
+        command: ["/bin/sh"]
+        args:
+        - -c
+        - |
+          echo "Copying pre-built files from MediaCMS image..."
+          mkdir -p /persistent/static/
+          cp -r /home/mediacms.io/mediacms/* /persistent/
+          chown -R 33:33 /persistent/
+          echo "PV files copied successfully"
+        volumeMounts:
+        - name: data
+          mountPath: /persistent
+        securityContext:
+          runAsUser: 0
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+      - name: wait-for-db
+        image: postgres:15
+        command: ['sh', '-c']
+        args:
+        - |
+          echo "Waiting for database to be ready..."
+          echo "Connecting to: $DB_HOST:$DB_PORT"
+          until pg_isready -h $DB_HOST -p $DB_PORT -U $DB_USER -d $DB_NAME; do
+            echo "Database not ready, waiting..."
+            sleep 3
+          done
+          echo "Database is ready!"
+        envFrom:
+        - configMapRef:
+            name: {{ include "mediacms.fullname" . }}-config
+        - secretRef:
+            name: {{ include "mediacms.fullname" . }}-secret
+      - name: migrate
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        command: ["/bin/bash"]
+        workingDir: /home/mediacms.io/mediacms
+        args:
+        - -c
+        - |
+          set -e
+          echo "Starting MediaCMS migrations..."
+          
+          # Set DATABASE_URL dynamically
+          export DATABASE_URL="postgres://$DB_USER:$DB_PASS@$DB_HOST:$DB_PORT/$DB_NAME"
+          echo "DATABASE_URL: $DATABASE_URL"
+          
+          export DJANGO_SETTINGS_MODULE=cms.settings
+          export PYTHONPATH=/home/mediacms.io/mediacms
+          
+          # Create a custom local settings file to override database configuration
+          echo "Creating custom database configuration..."
+          cat > /home/mediacms.io/mediacms/cms/local_settings.py << 'EOF'
+          import os
+          
+          DATABASES = {
+              'default': {
+                  'ENGINE': 'django.db.backends.postgresql',
+                  'NAME': os.environ.get('DB_NAME', 'mediacms'),
+                  'USER': os.environ.get('DB_USER', 'postgres'),
+                  'PASSWORD': os.environ.get('DB_PASS', ''),
+                  'HOST': os.environ.get('DB_HOST', 'localhost'),
+                  'PORT': os.environ.get('DB_PORT', '5432'),
+              }
+          }
+          
+          REDIS_HOST = os.environ.get('REDIS_HOST', 'mediacms-redis-master')
+          REDIS_PORT = os.environ.get('REDIS_PORT', '6379')
+          REDIS_LOCATION = "redis://{REDIS_HOST}:{REDIS_PORT}/1"
+          
+          CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', f'redis://{REDIS_HOST}:{REDIS_PORT}/0')
+          CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', f'redis://{REDIS_HOST}:{REDIS_PORT}/0')
+          
+          DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
+          ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', '*').split(',')
+          # TODO MOVE TO VALUES
+          PORTAL_NAME = "3004 US"
+          PORTAL_DESCRIPTION = "3004!"
+          TIME_ZONE = "America/Chicago"
+          DEFAULT_THEME = "dark"
+          FRONTEND_HOST = "http://mediacms.cluster.3004.us"
+
+          
+          print(f"Database configured: {DATABASES['default']['HOST']}:{DATABASES['default']['PORT']}")
+          print(f"Redis configured: {REDIS_HOST}:{REDIS_PORT}")
+          EOF
+          
+          echo "Creating directories..."
+          mkdir -p logs
+          mkdir -p pids
+
+          echo "Custom settings created, running migrations..."
+          python manage.py migrate
+          
+          echo "Loading Fixtures..."
+          python manage.py loaddata fixtures/categories.json
+          python manage.py loaddata fixtures/encoding_profiles.json
+
+          echo "Collecting static files..."
+          python manage.py collectstatic --noinput
+          
+          echo "Creating admin user..."
+          python -c "
+          import os
+          import django
+          django.setup()
+          from django.contrib.auth import get_user_model
+          User = get_user_model()
+          username = os.environ.get('ADMIN_USER', 'admin')
+          email = os.environ.get('ADMIN_EMAIL', 'admin@localhost')
+          password = os.environ.get('ADMIN_PASSWORD', 'admin')
+          if not User.objects.filter(username=username).exists():
+              User.objects.create_superuser(username, email, password)
+              print(f'Superuser {username} created')
+          else:
+              print(f'Superuser {username} already exists')
+          " || echo "Admin user creation skipped"
+          
+          echo "Migration completed successfully"
+          touch /home/mediacms.io/mediacms/logs/debug.log
+          chmod 777 /home/mediacms.io/mediacms/logs/debug.log
+          sed -i 's/127.0.0.1:6379/mediacms-redis-master:6379/g' /home/mediacms.io/mediacms/cms/settings.py
+        envFrom:
+        - configMapRef:
+            name: {{ include "mediacms.fullname" . }}-config
+        - secretRef:
+            name: {{ include "mediacms.fullname" . }}-secret
+        volumeMounts:
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          mountPath: /home/mediacms.io/mediacms
+        - name: media
+          mountPath: /home/mediacms.io/mediacms/media_files
+        {{- end }}
+        resources:
+          {{- toYaml .Values.migrations.resources | nindent 10 }}
+      containers:
+      - name: mediacms
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -e
+          echo "Starting MediaCMS web server..."
+          
+          # Ensure custom database settings exist
+          if [ ! -f "/home/mediacms.io/mediacms/cms/local_settings.py" ]; then
+            echo "Creating custom database configuration..."
+            cat > /home/mediacms.io/mediacms/cms/local_settings.py << 'EOF'
+          import os
+          
+          DATABASES = {
+              'default': {
+                  'ENGINE': 'django.db.backends.postgresql',
+                  'NAME': os.environ.get('DB_NAME', 'mediacms'),
+                  'USER': os.environ.get('DB_USER', 'postgres'),
+                  'PASSWORD': os.environ.get('DB_PASS', ''),
+                  'HOST': os.environ.get('DB_HOST', 'localhost'),
+                  'PORT': os.environ.get('DB_PORT', '5432'),
+              }
+          }
+          
+          REDIS_HOST = os.environ.get('REDIS_HOST', 'localhost')
+          REDIS_PORT = os.environ.get('REDIS_PORT', '6379')
+          
+          CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', f'redis://{REDIS_HOST}:{REDIS_PORT}/0')
+          CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', f'redis://{REDIS_HOST}:{REDIS_PORT}/0')
+          
+          DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
+          ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', '*').split(',')
+          
+          print(f"Database configured: {DATABASES['default']['HOST']}:{DATABASES['default']['PORT']}")
+          print(f"Redis configured: {REDIS_HOST}:{REDIS_PORT}")
+          EOF
+          fi
+          
+          # Run the prestart script to configure services
+          echo "Configuring MediaCMS services..."
+          ./deploy/docker/prestart.sh
+          
+          # Fix nginx to listen on all interfaces, not just localhost
+          echo "Fixing nginx configuration to listen on all interfaces..."
+          sed -i 's/listen 127.0.0.1:80;/listen 80;/g' /etc/nginx/sites-enabled/default
+          sed -i 's/listen 127.0.0.1:80/listen 80/g' /etc/nginx/sites-enabled/default
+          
+          # Check the fixed configuration
+          echo "=== Checking nginx configuration ==="
+          cat /etc/nginx/sites-enabled/default | grep listen
+          nginx -t || echo "Nginx config test failed"
+          
+          # Start supervisor with verbose logging
+          echo "Starting supervisor to keep services running..."
+          echo "=== Supervisor configuration ==="
+          cat /etc/supervisor/supervisord.conf
+          
+          # Start supervisor
+          exec /usr/bin/supervisord -c /etc/supervisor/supervisord.conf -n
+        workingDir: /home/mediacms.io/mediacms
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+          allowPrivilegeEscalation: true
+        env:
+        - name: ENABLE_UWSGI
+          value: "yes"
+        - name: ENABLE_NGINX
+          value: "yes"
+        - name: ENABLE_CELERY_BEAT
+          value: "no"
+        - name: ENABLE_CELERY_SHORT
+          value: "no"
+        - name: ENABLE_CELERY_LONG
+          value: "no"
+        - name: ENABLE_MIGRATIONS
+          value: "no"
+        envFrom:
+        - configMapRef:
+            name: {{ include "mediacms.fullname" . }}-config
+        - secretRef:
+            name: {{ include "mediacms.fullname" . }}-secret
+        ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+        volumeMounts:
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          mountPath: /home/mediacms.io/mediacms
+        - name: media
+          mountPath: /home/mediacms.io/mediacms/media_files
+        {{- end }}
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 120
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 3
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+      volumes:
+      {{- if .Values.persistence.enabled }}
+      - name: data
+        persistentVolumeClaim:
+          claimName: {{ include "mediacms.fullname" . }}-data
+      - name: media
+        persistentVolumeClaim:
+          claimName: {{ include "mediacms.fullname" . }}-media
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

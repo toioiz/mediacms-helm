@@ -1,0 +1,28 @@
+# Chart.yaml
+apiVersion: v2
+name: mediacms
+description: A Helm chart for MediaCMS - Modern video and media CMS
+type: application
+version: 0.1.0
+appVersion: "latest"
+keywords:
+  - media
+  - video
+  - cms
+  - django
+  - react
+home: https://mediacms.io
+sources:
+  - https://github.com/mediacms-io/mediacms
+maintainers:
+  - name: MediaCMS Community
+    url: https://github.com/mediacms-io/mediacms
+dependencies:
+  - name: postgresql
+    version: "12.1.9"
+    repository: "https://charts.bitnami.com/bitnami"
+    condition: postgresql.enabled
+  - name: redis
+    version: "17.4.3"
+    repository: "https://charts.bitnami.com/bitnami"
+    condition: redis.enabled
